@@ -14,15 +14,10 @@
 #   KOOK_TARGET_TYPE  --type 省略时回退
 #   KOOK_TARGET_ID    --target 省略时回退
 #
-# .env 加载顺序（先加载者优先，模拟 python-dotenv override=False）：
-#   1) $PWD/.env                     （当前工作目录）
-#   2) $CLAUDE_PROJECT_DIR/.env      （Claude Code 注入的项目根，作为 hook 时一般等于 1）
-#   3) $CLAUDE_PLUGIN_ROOT/.env      （plugin 安装目录，作为所有项目共享的全局回退）
-#   4) $SCRIPT_DIR/.env              （脚本所在目录，本仓库自测/兜底）
-#   5) $SCRIPT_DIR/../.env           （仓库根 .env，开发自测兜底）
-# 加载逻辑见 _load_env.sh，hook 脚本（on-*.sh）走同一套。
+# 配置优先级与旧路径回退见 _load_env.sh；hook 通过 KOOK_PROJECT_DIR 传项目目录。
 
 set -euo pipefail
+case "${OSTYPE:-}" in msys*|cygwin*) export LC_ALL=C.UTF-8 ;; esac
 
 API_BASE="https://www.kookapp.cn/api/v3"
 TIMEOUT=10
@@ -171,7 +166,7 @@ RESP="$(
     --arg content "$MESSAGE" \
     '{type: $type, target_id: $target_id, content: $content}' \
   | tr -d '\r' \
-  | curl --silent --show-error --max-time "$TIMEOUT" \
+  | curl --fail --silent --show-error --max-time "$TIMEOUT" \
       -X POST "$URL" \
       -H "Authorization: Bot $TOKEN" \
       -H "Content-Type: application/json; charset=utf-8" \
@@ -184,14 +179,14 @@ if ! echo "$RESP" | jq -e . >/dev/null 2>&1; then
   exit 1
 fi
 
-CODE="$(jq -r '.code // "null"' <<<"$RESP")"
+CODE="$(jq -r '.code // "null"' <<<"$RESP" | tr -d '\r')"
 if [ "$CODE" != "0" ]; then
   MSG="$(jq -r '.message // "(无错误信息)"' <<<"$RESP")"
   echo "error: KOOK 返回失败 code=$CODE message=$MSG" >&2
   exit 1
 fi
 
-MSG_ID="$(jq -r '.data.msg_id // empty' <<<"$RESP")"
+MSG_ID="$(jq -r '.data.msg_id // empty' <<<"$RESP" | tr -d '\r')"
 [ -n "$MSG_ID" ] || die "返回成功但缺少 msg_id，原始返回: $RESP"
 
 printf '%s\n' "$MSG_ID"

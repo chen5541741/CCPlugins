@@ -1,0 +1,26 @@
+name: kook-notify
+on:
+  push:
+    paths: ['kook-notify/**', '.agents/plugins/**', '.github/workflows/kook-notify.yml']
+  pull_request:
+    paths: ['kook-notify/**', '.agents/plugins/**', '.github/workflows/kook-notify.yml']
+jobs:
+  hooks:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check dependencies
+        shell: bash
+        run: |
+          command -v jq
+          command -v curl
+          command -v sha256sum
+          for script in kook-notify/scripts/*.sh; do bash -n "$script"; done
+      - name: Hook contract tests (fake HTTP)
+        run: python kook-notify/tests/test_hooks.py -v

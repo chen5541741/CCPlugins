@@ -18,7 +18,7 @@ kook_session_title() {
   # jsonl 默认 jq 按行处理：select 不匹配则该行无输出，匹配则输出 aiTitle。
   # tail -n1 取最后一条（也即最新生成的 title，Claude Code 可能多次重写）。
   # tr -d '\r' 兜底 jq.exe stdout 的 Windows text mode CRLF。
-  jq -r 'select(.type=="ai-title") | .aiTitle // empty' "$path" 2>/dev/null \
+  jq -r 'select(.type=="ai-title") | .aiTitle // empty' < "$path" 2>/dev/null \
     | tail -n1 \
     | tr -d '\r'
 }

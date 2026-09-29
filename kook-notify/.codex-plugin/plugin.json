@@ -1,0 +1,18 @@
+{
+  "name": "kook-notify",
+  "version": "0.2.0",
+  "hooks": "./hooks/codex.json",
+  "description": "KOOK notifications for Codex CLI on Windows and Linux",
+  "author": {
+    "name": "nearl"
+  },
+  "interface": {
+    "displayName": "Kook Notify",
+    "shortDescription": "Notify KOOK when Codex needs you or a long turn ends.",
+    "longDescription": "Local command hooks for turn completion, approval and user input notifications.",
+    "developerName": "nearl",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": "Explain how to configure KOOK notifications."
+  }
+}
