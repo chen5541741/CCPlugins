@@ -23,21 +23,28 @@ kook_session_title() {
     | tr -d '\r' || return 0
 }
 
-# 从 Antigravity 本地 Language Server 查询会话标题（仅取 annotations.title，
-# 不回退到包含原始用户 prompt 的 state.summary）。
-kook_antigravity_title() {
-  local conversation_id="${1:-}" resp=""
+# 查询 Antigravity 本地 Language Server 会话元信息（返回原始 JSON，失败输出空串）。
+kook_antigravity_conversation() {
+  local conversation_id="${1:-}"
   [ -n "$conversation_id" ] || return 0
   [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] || return 0
   [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ] || return 0
-  resp="$(
-    jq -cn --arg id "$conversation_id" '{conversationId:$id}' \
+  jq -cn --arg id "$conversation_id" '{conversationId:$id}' \
     | curl --fail --silent --max-time 1 \
         -X POST "http://${ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/GetConversation" \
         -H "Content-Type: application/json" \
         -H "Connect-Protocol-Version: 1" \
         -H "x-antigravity-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
-        --data-binary @- 2>/dev/null
-  )" || return 0
+        --data-binary @- 2>/dev/null || return 0
+}
+
+# 从 Antigravity 本地 Language Server 查询会话标题（仅取 annotations.title，
+# 不回退到包含原始用户 prompt 的 state.summary）。支持传入已缓存的 JSON。
+kook_antigravity_title() {
+  local conversation_id="${1:-}" resp="${2:-}"
+  if [ -z "$resp" ]; then
+    resp="$(kook_antigravity_conversation "$conversation_id")" || return 0
+  fi
+  [ -n "$resp" ] || return 0
   printf '%s' "$resp" | jq -r '.annotations.title // empty | select(type == "string")' 2>/dev/null | tr -d '\r\n' || return 0
 }

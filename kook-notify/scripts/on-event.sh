@@ -32,6 +32,7 @@ if ! printf '%s' "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
   printf 'kook-notify: invalid hook JSON\n' >&2; exit 0
 fi
 field() { printf '%s' "$input" | jq -r "$1 // empty | select(type == \"string\")" | tr -d '\r'; }
+digest() { sha256sum | cut -d ' ' -f 1; }
 
 root_session=""
 turn=""
@@ -42,6 +43,10 @@ termination_reason=""
 execution_num="0"
 continuation_active="false"
 fully_idle="true"
+last_user_input_hash=""
+is_subagent=0
+subagent_name=""
+agy_conv_json=""
 
 if [ "$platform" = antigravity ]; then
   event="$(field '.hookEventName')"
@@ -53,16 +58,18 @@ if [ "$platform" = antigravity ]; then
   fi
   session="$(field '.conversationId')"
   root_session="$(field '.rootConversationId')"
-  if [ -n "$root_session" ] && [ "$root_session" != "$session" ] && [ "$event" != PreToolUse ] && [ "$event" != PostToolUse ]; then
-    exit 0
-  fi
   cwd="$(field '.cwd')"
   if [ -z "$cwd" ]; then cwd="$(field '.workspacePaths[0]')"; fi
   tool="$(field '.toolCall.name')"
   request_id="$(field '.toolCall.id')"
   transcript_path="$(field '.transcriptPath')"
   case "$transcript_path" in "~/"*) transcript_path="${HOME}/${transcript_path#~/}" ;; esac
-  if [ "$event" = Stop ]; then
+  if [ "$event" = PreInvocation ]; then
+    last_user_input="$(field '.lastUserInput')"
+    if [ -n "$last_user_input" ]; then
+      last_user_input_hash="$(printf '%s' "$last_user_input" | digest)"
+    fi
+  elif [ "$event" = Stop ]; then
     termination_reason="$(field '.terminationReason')"
     execution_num="$(printf '%s' "$input" | jq -r 'if (.executionNum // 0 | type) == "number" then (.executionNum // 0 | floor | tostring) else "0" end' | tr -d '\r')"
     continuation_active="$(printf '%s' "$input" | jq -r 'if .continuationActive == true then "true" else "false" end' | tr -d '\r')"
@@ -79,7 +86,10 @@ else
   transcript_path="$(field '.transcript_path')"
 fi
 
-if [ -n "$cwd" ] && command -v cygpath >/dev/null 2>&1; then cwd="$(cygpath -u "$cwd")"; fi
+if command -v cygpath >/dev/null 2>&1; then
+  [ -n "$cwd" ] && cwd="$(cygpath -u "$cwd")"
+  [ -n "$transcript_path" ] && transcript_path="$(cygpath -u "$transcript_path")"
+fi
 export KOOK_PROJECT_DIR="$cwd"
 . "$SCRIPT_DIR/_load_env.sh"
 kook_load_env "$SCRIPT_DIR" "$cwd"
@@ -87,7 +97,68 @@ kook_load_env "$SCRIPT_DIR" "$cwd"
 [ -n "$session" ] || exit 0
 # Do not collapse native Codex turns into session-only state.
 if [ "$platform" = codex ] && [ -z "$turn" ]; then exit 0; fi
-digest() { sha256sum | cut -d ' ' -f 1; }
+
+subagent_mode="${KOOK_NOTIFY_SUBAGENT:-skip}"
+case "$subagent_mode" in
+  skip|tag|off) ;;
+  *)
+    printf 'kook-notify: KOOK_NOTIFY_SUBAGENT must be skip, tag, or off; defaulting to skip\n' >&2
+    subagent_mode=skip
+    ;;
+esac
+
+# Detect whether the current session is a subagent across all supported hosts.
+if [ "$platform" = antigravity ]; then
+  if [ -n "$root_session" ] && [ "$root_session" != "$session" ]; then
+    is_subagent=1
+  elif [ -n "${ANTIGRAVITY_ROOT_CONVERSATION_ID:-}" ] && [ "$ANTIGRAVITY_ROOT_CONVERSATION_ID" != "$session" ]; then
+    is_subagent=1
+  elif [ -z "$root_session" ] && [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]; then
+    . "$SCRIPT_DIR/_session_title.sh"
+    agy_conv_json="$(kook_antigravity_conversation "$session")"
+    if [ -n "$agy_conv_json" ]; then
+      agy_parent="$(printf '%s' "$agy_conv_json" | jq -r '.metadata.parentConversationId // empty | select(type == "string")' 2>/dev/null | tr -d '\r' || true)"
+      agy_root="$(printf '%s' "$agy_conv_json" | jq -r '.metadata.rootConversationId // empty | select(type == "string")' 2>/dev/null | tr -d '\r' || true)"
+      if [ -n "$agy_parent" ] || { [ -n "$agy_root" ] && [ "$agy_root" != "$session" ]; }; then
+        is_subagent=1
+      fi
+    fi
+  fi
+elif [ "$platform" = codex ]; then
+  if printf '%s' "$input" | jq -e '(.is_subagent == true) or ((.parent_session_id // .parent_thread_id // .agent_id // "") | (type == "string" and length > 0))' >/dev/null 2>&1; then
+    is_subagent=1
+    subagent_name="$(printf '%s' "$input" | jq -r '(.agent_nickname // .agent_role // .agent_type // ((.agent_path // "") | if type == "string" and length > 0 then split("/") | last else empty end)) // empty | select(type == "string")' | tr -d '\r\n')"
+  elif [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
+    meta_line="$(head -n 1 -- "$transcript_path" 2>/dev/null || true)"
+    if [ -n "$meta_line" ] && printf '%s' "$meta_line" | jq -e '.type == "session_meta" and (((.payload.source | type) == "object" and (.payload.source | has("subagent"))) or ((.payload.parent_thread_id // "") | (type == "string" and length > 0)))' >/dev/null 2>&1; then
+      is_subagent=1
+      subagent_name="$(printf '%s' "$meta_line" | jq -r '(.payload.agent_nickname // .payload.source.subagent.thread_spawn.agent_nickname // .payload.agent_role // .payload.source.subagent.thread_spawn.agent_role // ((.payload.agent_path // .payload.source.subagent.thread_spawn.agent_path // "") | if type == "string" and length > 0 then split("/") | last else empty end)) // empty | select(type == "string")' 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+  fi
+elif [ "$platform" = claude ]; then
+  if printf '%s' "$input" | jq -e '((.agent_id // .agent_transcript_path // "") | (type == "string" and length > 0))' >/dev/null 2>&1; then
+    is_subagent=1
+    subagent_name="$(field '.agent_type')"
+  fi
+fi
+
+if [ "$is_subagent" = 1 ]; then
+  [ "$subagent_mode" = off ] && exit 0
+  if [ "$subagent_mode" = skip ]; then
+    case "$event" in
+      UserPromptSubmit|PreInvocation) exit 0 ;;
+      Stop)
+        # In skip mode, suppress normal subagent completion and plain-text questions;
+        # still surface Antigravity abnormal terminations (ERROR / MAX_* / hook kill).
+        if [ "$platform" != antigravity ]; then exit 0; fi
+        case "$termination_reason" in
+          ""|NO_TOOL_CALL|TERMINAL_STEP_TYPE|INJECTED_RESPONSE|USER_CANCELED) exit 0 ;;
+        esac
+        ;;
+    esac
+  fi
+fi
+
 key="$(printf '%s\n%s\n%s' "$platform" "$session" "$turn" | digest)"
 state_dir="${KOOK_STATE_DIR:-${HOME}/.cache/kook-notify/state}"
 mkdir -p "$state_dir"
@@ -104,13 +175,25 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
   sleep 0.1
 done
 if [ "$locked" = 0 ]; then printf 'kook-notify: state busy; skipped event\n' >&2; exit 0; fi
-state='{"start":null,"closed":false,"sent":[],"pending":null,"generation":0}'
+state='{"start":null,"closed":false,"waiting_bg":false,"prompt_hash":"","sent":[],"pending":null,"generation":0}'
 if [ -f "$state_file" ]; then state="$(cat "$state_file")"; fi
 save() { printf '%s\n' "$state" > "$state_file.tmp.$$"; mv -f -- "$state_file.tmp.$$" "$state_file"; }
 now="$(date +%s)"
 if [ "$event" = UserPromptSubmit ] || [ "$event" = PreInvocation ]; then
-  if [ "$platform" = claude ] || [ "$platform" = antigravity ]; then
-    state='{"start":null,"closed":false,"sent":[],"pending":null,"generation":0}'
+  if [ "$platform" = claude ]; then
+    state='{"start":null,"closed":false,"waiting_bg":false,"prompt_hash":"","sent":[],"pending":null,"generation":0}'
+  elif [ "$platform" = antigravity ]; then
+    prev_closed="$(printf '%s' "$state" | jq -r '.closed // false' | tr -d '\r')"
+    prev_waiting="$(printf '%s' "$state" | jq -r '.waiting_bg // false' | tr -d '\r')"
+    prev_prompt="$(printf '%s' "$state" | jq -r '.prompt_hash // ""' | tr -d '\r')"
+    # Preserve the turn start clock when waking up from background tasks/subagents
+    # for the same user prompt; reset cleanly on a new turn or new user prompt.
+    if [ "$prev_waiting" = true ] && [ "$prev_closed" != true ] && { [ -z "$last_user_input_hash" ] || [ -z "$prev_prompt" ] || [ "$last_user_input_hash" = "$prev_prompt" ]; }; then
+      state="$(printf '%s' "$state" | jq -c --argjson now "$now" '.waiting_bg=false | .start=(.start // $now)')"
+    else
+      state="$(jq -cn --argjson now "$now" --arg ph "$last_user_input_hash" '{start:$now,closed:false,waiting_bg:false,prompt_hash:$ph,sent:[],pending:null,generation:0}')"
+    fi
+    save; exit 0
   fi
   state="$(printf '%s' "$state" | jq -c --argjson now "$now" '.start = (.start // $now)')"
   save; exit 0
@@ -157,7 +240,11 @@ project=""
 if [ -n "$cwd" ]; then
   project="${cwd%/}"; project="${project##*/}"; project="${project##*\\}"
 fi
-message="${KOOK_NOTIFY_DIY:+[${KOOK_NOTIFY_DIY}]}${project:+[${project}]} ${label}"
+subagent_tag=""
+if [ "$is_subagent" = 1 ]; then
+  subagent_tag=" [Subagent${subagent_name:+: ${subagent_name}}]"
+fi
+message="${KOOK_NOTIFY_DIY:+[${KOOK_NOTIFY_DIY}]}${project:+[${project}]} ${label}${subagent_tag}"
 message="${message# }"
 notice_key=""; extra=""
 case "$event" in
@@ -168,11 +255,12 @@ case "$event" in
     else
       notice_key=stop
     fi
-    state="$(printf '%s' "$state" | jq -c '.closed=true | .pending=null')"
-    save
     if [ "$platform" = antigravity ]; then
       case "$termination_reason" in
-        USER_CANCELED) exit 0 ;;
+        USER_CANCELED)
+          state="$(printf '%s' "$state" | jq -c '.closed=true | .waiting_bg=false | .pending=null')"
+          save; exit 0
+          ;;
         ERROR) extra='异常中断 · 执行出错' ;;
         MAX_INVOCATIONS) extra='异常中断 · 达到最大调用次数' ;;
         MAX_FORCED_INVOCATIONS) extra='异常中断 · 达到最大续行次数' ;;
@@ -182,7 +270,10 @@ case "$event" in
         *) extra="异常中断 · ${termination_reason}" ;;
       esac
     fi
-    if [ -z "$extra" ]; then
+    if [ -n "$extra" ]; then
+      state="$(printf '%s' "$state" | jq -c '.closed=true | .waiting_bg=false | .pending=null')"
+      save
+    else
       last_msg=""
       if [ "$platform" = codex ] && [ "${KOOK_NOTIFY_QUESTIONS:-1}" != 0 ]; then
         last_msg="$(printf '%s' "$input" | jq -r '.last_assistant_message // "" | select(type == "string")')"
@@ -191,7 +282,25 @@ case "$event" in
       fi
       if [ -n "$last_msg" ] && printf '%s' "$last_msg" | jq -Rse "$(cat "$SCRIPT_DIR/_question.jq")" >/dev/null; then
         extra='可能需要你回答'
+        if [ "$platform" = antigravity ] && [ "$fully_idle" = false ]; then
+          # Waiting on background work/subagents while asking the user: keep turn open
+          # so final completion still fires when fullyIdle becomes true.
+          notice_key="stop-bg-q:$(printf '%s' "$last_msg" | digest)"
+          if printf '%s' "$state" | jq -e --arg key "$notice_key" '.sent | index($key) != null' >/dev/null; then exit 0; fi
+          state="$(printf '%s' "$state" | jq -c '.waiting_bg=true | .pending=null')"
+          save
+        else
+          state="$(printf '%s' "$state" | jq -c '.closed=true | .waiting_bg=false | .pending=null')"
+          save
+        fi
+      elif [ "$platform" = antigravity ] && [ "$fully_idle" = false ]; then
+        # Main session paused waiting for background tasks or subagents; do not push
+        # an intermediate completion alert and preserve the turn start clock.
+        state="$(printf '%s' "$state" | jq -c '.waiting_bg=true | .pending=null')"
+        save; exit 0
       else
+        state="$(printf '%s' "$state" | jq -c '.closed=true | .waiting_bg=false | .pending=null')"
+        save
         threshold="${KOOK_NOTIFY_THRESHOLD:-60}"
         if ! [[ "$threshold" =~ ^[0-9]{1,9}$ ]]; then
           printf 'kook-notify: KOOK_NOTIFY_THRESHOLD must be a nonnegative integer\n' >&2; exit 0
@@ -202,9 +311,6 @@ case "$event" in
         elapsed=$((now - start))
         [ "$elapsed" -ge "$threshold" ] || exit 0
         extra="本轮结束 · $((elapsed / 60))m$((elapsed % 60))s"
-        if [ "$platform" = antigravity ] && [ "$fully_idle" = false ]; then
-          extra="${extra} · 后台任务运行中"
-        fi
       fi
     fi
     ;;
@@ -237,7 +343,7 @@ if [ "$platform" = claude ]; then
   if [ -n "$title" ]; then message="${message}"$'\n'"📝 ${title}"; fi
 elif [ "$platform" = antigravity ]; then
   . "$SCRIPT_DIR/_session_title.sh"
-  title="$(kook_antigravity_title "$session")"
+  title="$(kook_antigravity_title "$session" "$agy_conv_json")"
   if [ -n "$title" ]; then message="${message}"$'\n'"📝 ${title}"; fi
 fi
 # Claim before delivery: do not retry automatically after an ambiguous HTTP result.

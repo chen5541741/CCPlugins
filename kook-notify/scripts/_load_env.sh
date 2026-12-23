@@ -8,7 +8,7 @@ _kook_load_env_file() {
     [[ "$line" =~ ^[[:space:]]*(KOOK_[A-Z0-9_]+)[[:space:]]*=(.*)$ ]] || continue
     key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
     case "$key" in
-      KOOK_BOT_TOKEN|KOOK_TARGET_TYPE|KOOK_TARGET_ID|KOOK_NOTIFY|KOOK_NOTIFY_THRESHOLD|KOOK_NOTIFY_DIY|KOOK_NOTIFY_QUESTIONS) ;;
+      KOOK_BOT_TOKEN|KOOK_TARGET_TYPE|KOOK_TARGET_ID|KOOK_NOTIFY|KOOK_NOTIFY_THRESHOLD|KOOK_NOTIFY_DIY|KOOK_NOTIFY_QUESTIONS|KOOK_NOTIFY_SUBAGENT) ;;
       *) continue ;;
     esac
     val="${val#"${val%%[![:space:]]*}"}"

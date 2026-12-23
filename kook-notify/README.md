@@ -120,6 +120,7 @@ KOOK_TARGET_ID=频道ID
 KOOK_NOTIFY=1
 KOOK_NOTIFY_THRESHOLD=60
 KOOK_NOTIFY_QUESTIONS=1
+KOOK_NOTIFY_SUBAGENT=skip
 KOOK_NOTIFY_DIY=Work-PC
 ```
 
@@ -127,19 +128,24 @@ KOOK_NOTIFY_DIY=Work-PC
 
 读取器只处理已知 KOOK 设置，不执行 `$()`、反引号或变量展开。支持 CRLF、首尾引号和未加引号值中以空白分隔的行内注释。显式空值也算已设置，不从低优先级文件补齐。
 
-阈值为 0–999999999 的整数秒，仅约束本轮结束通知。`KOOK_NOTIFY=0` 关闭全部 hook 通知；`KOOK_NOTIFY_QUESTIONS=0` 仅关闭 Codex 与 Antigravity 的普通文字提问检测。
+阈值为 0–999999999 的整数秒，仅约束本轮结束通知。`KOOK_NOTIFY=0` 关闭全部 hook 通知；`KOOK_NOTIFY_QUESTIONS=0` 仅关闭 Codex 与 Antigravity 的普通文字提问检测；`KOOK_NOTIFY_SUBAGENT` 控制子代理会话通知策略：
+
+- `skip`（默认）：跳过子代理的常规结束与普通文字提问通知，仅在子代理需要权限审批、发起结构化提问、发出注意提醒或异常中断时推送，并在消息中标注 `[Subagent]`（如有名称则标注 `[Subagent: <名称>]`）。主会话正常结束通知不受影响。
+- `tag`：保留全部子代理通知，并在消息中显式标注 `[Subagent]` 以区分主会话。
+- `off`：彻底屏蔽子代理的所有事件通知。
 
 ## 通知行为
 
 | 场景 | Codex CLI | Claude Code | Antigravity |
 |---|---|---|---|
-| 用户提交输入 | 开始计时，按 session/turn 隔离 | 开始计时，按 session 隔离 | `PreInvocation`（仅 `invocationNum == 0`）开始计时，自动跳过子代理 |
-| 本轮结束 | 达到阈值才提醒 | 达到阈值才提醒 | `Stop` 正常结束且达到阈值才提醒（后台任务未完成时附加标注） |
+| 用户提交输入 | 开始计时，按 session/turn 隔离 | 开始计时，按 session 隔离 | `PreInvocation`（仅 `invocationNum == 0`）开始计时；等待子代理/后台任务唤醒时延续原计时 |
+| 本轮结束 | 达到阈值才提醒 | 达到阈值才提醒 | `Stop` 正常结束且全部空闲（`fullyIdle != false`）达到阈值时提醒；主会话挂起等待后台/子代理（`fullyIdle == false`）时不提前误推 |
 | 异常中断 | — | — | `ERROR` / `MAX_INVOCATIONS` / `MAX_FORCED_INVOCATIONS` / `MAX_TOKEN_BUDGET_EXCEEDED` / `TERMINAL_CUSTOM_HOOK` 立即提醒 |
 | 权限审批 | `PermissionRequest` 立即提醒 | 沿用 `Notification` 注意提醒 | 暂不支持（Antigravity 原生暂无对应 hook 事件） |
 | 结构化提问 | `request_user_input` 执行前立即提醒，返回后解除等待 | 沿用原生 `Notification` | `PreToolUse(ask_question)` 立即提醒，`PostToolUse` 解除等待 |
 | 普通文字提问 | 结束时用保守规则识别，立即提醒 | 不额外识别 | 结束时读取 `transcript_full.jsonl`（回退 `transcript.jsonl`）末条回复，用保守规则识别 |
 | 用户中断 | 清理本轮状态，不发结束通知 | 下一次提交输入重置计时 | `Stop(terminationReason=USER_CANCELED)` 清理状态，不发结束通知 |
+| 子代理识别 | 原生字段或 `transcript_path` 首行 `session_meta` | `agent_id` / `agent_type` / `agent_transcript_path` | `rootConversationId`、环境变量及本地 `GetConversation` 兜底 |
 
 “本轮结束”不表示整个用户目标已经实现。耗时为提交输入到结束的墙钟时间，包含审批与回答等待。
 
@@ -148,10 +154,12 @@ KOOK_NOTIFY_DIY=Work-PC
 ```text
 [Work-PC][my-project] Codex 本轮结束 · 2m15s · 会话 abc12345
 [Work-PC][my-project] Codex 需要权限审批 · Bash · 会话 abc12345
+[Work-PC][my-project] Codex [Subagent: Tesla] 需要权限审批 · Bash · 会话 def67890
 [Work-PC][my-project] Codex 需要你回答 · 会话 abc12345
 [Work-PC][my-project] Codex 可能需要你回答 · 会话 abc12345
 [Work-PC][my-project] Antigravity 本轮结束 · 2m15s · 会话 abc12345
 [Work-PC][my-project] Antigravity 异常中断 · 执行出错 · 会话 abc12345
+[Work-PC][my-project] Antigravity [Subagent] 需要你回答 · 会话 def67890
 ```
 
 Codex 不解析会话标题，不向 KOOK 发送问题、回答或命令正文。Claude 保留从 transcript 获取会话标题的兼容行为；Antigravity 在 hook 环境提供本地 Language Server 地址与 CSRF 令牌时，仅查询 `annotations.title`（不读取原始用户 prompt），不可用时优雅降级不显示标题。

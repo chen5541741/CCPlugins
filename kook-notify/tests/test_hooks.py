@@ -369,21 +369,116 @@ class HookTests(unittest.TestCase):
         self.call_agy("Stop", now=3005, terminationReason="NO_TOOL_CALL", transcriptPath=compact_only.as_posix())
         self.assertEqual(len(self.messages()), 1)
 
-    def test_antigravity_subagent_skip_no_workspace_and_continuation(self):
-        # Subagent turns are skipped for PreInvocation/Stop.
-        self.call_agy("PreInvocation", now=1000, conversationId="sub-1111", rootConversationId="conv-12345678", invocationNum=0)
-        self.call_agy("Stop", now=1200, conversationId="sub-1111", rootConversationId="conv-12345678", terminationReason="ERROR")
+    def test_antigravity_fully_idle_wait_wakeup_no_workspace_and_continuation(self):
+        # Main session waiting for subagents/background tasks (fullyIdle=False) must not push
+        # premature completion, and must preserve start time across wakeup for the same prompt.
+        self.call_agy("PreInvocation", now=1000, invocationNum=0, lastUserInput="Build feature X")
+        self.call_agy("Stop", now=1015, executionNum=0, fullyIdle=False, terminationReason="NO_TOOL_CALL")
         self.assertEqual(self.messages(), [])
-        # Continuation Stop after an earlier short Stop notifies once when threshold is met.
-        self.call_agy("PreInvocation", now=1000, invocationNum=0, cwd="", workspacePaths=[])
-        self.call_agy("Stop", now=1010, executionNum=0, continuationActive=False, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
-        self.assertEqual(self.messages(), [])
-        self.call_agy("Stop", now=1070, executionNum=1, continuationActive=True, fullyIdle=False, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
-        self.call_agy("Stop", now=1075, executionNum=1, continuationActive=True, fullyIdle=False, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        # Wakeup after subagent finishes: same lastUserInput keeps original start=1000.
+        self.call_agy("PreInvocation", now=1070, invocationNum=0, lastUserInput="Build feature X")
+        self.call_agy("Stop", now=1080, executionNum=0, fullyIdle=True, terminationReason="NO_TOOL_CALL")
         self.assertEqual(len(self.messages()), 1)
-        content = self.messages()[0]["content"]
-        self.assertTrue(content.startswith("Antigravity 本轮结束 · 1m10s · 后台任务运行中"), content)
+        self.assertIn("Antigravity 本轮结束 · 1m20s", self.messages()[0]["content"])
+        self.assertNotIn("[Subagent", self.messages()[0]["content"])
+        # Continuation Stop after an earlier short Stop notifies once when threshold is met,
+        # and empty cwd omits project bracket instead of using plugin directory name.
+        self.call_agy("PreInvocation", now=2000, invocationNum=0, cwd="", workspacePaths=[], lastUserInput="Second task")
+        self.call_agy("Stop", now=2010, executionNum=0, continuationActive=False, fullyIdle=True, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        self.assertEqual(len(self.messages()), 1)
+        self.call_agy("Stop", now=2070, executionNum=1, continuationActive=True, fullyIdle=True, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        self.call_agy("Stop", now=2075, executionNum=1, continuationActive=True, fullyIdle=True, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        self.assertEqual(len(self.messages()), 2)
+        content = self.messages()[1]["content"]
+        self.assertTrue(content.startswith("Antigravity 本轮结束 · 1m10s"), content)
         self.assertNotIn(self.plugin.name, content)
+
+    def test_antigravity_subagent_modes_and_env_fallback(self):
+        # Default skip mode: suppress normal subagent Stop, keep abnormal Stop & ask_question with [Subagent].
+        self.call_agy("PreInvocation", now=1000, conversationId="sub-1111", rootConversationId="conv-12345678", invocationNum=0)
+        self.call_agy("Stop", now=1200, conversationId="sub-1111", rootConversationId="conv-12345678", terminationReason="NO_TOOL_CALL")
+        self.assertEqual(self.messages(), [])
+        self.call_agy("Stop", now=1205, conversationId="sub-1111", rootConversationId="conv-12345678", terminationReason="ERROR")
+        self.call_agy("PreToolUse", now=1206, conversationId="sub-2222", rootConversationId="conv-12345678",
+                      toolCall={"id": "sq1", "name": "ask_question", "args": {}})
+        self.assertEqual(len(self.messages()), 2)
+        self.assertIn("Antigravity [Subagent] 异常中断 · 执行出错", self.messages()[0]["content"])
+        self.assertIn("Antigravity [Subagent] 需要你回答", self.messages()[1]["content"])
+        # Env fallback when rootConversationId is omitted from payload.
+        self.env["ANTIGRAVITY_ROOT_CONVERSATION_ID"] = "conv-12345678"
+        self.call_agy("PreInvocation", now=1300, conversationId="sub-3333", rootConversationId="", invocationNum=0)
+        self.call_agy("Stop", now=1500, conversationId="sub-3333", rootConversationId="", terminationReason="NO_TOOL_CALL")
+        del self.env["ANTIGRAVITY_ROOT_CONVERSATION_ID"]
+        self.assertEqual(len(self.messages()), 2)
+        # tag mode: push subagent normal completion with [Subagent] label.
+        self.env["KOOK_NOTIFY_SUBAGENT"] = "tag"
+        self.call_agy("PreInvocation", now=2000, conversationId="sub-4444", rootConversationId="conv-12345678", invocationNum=0)
+        self.call_agy("Stop", now=2070, conversationId="sub-4444", rootConversationId="conv-12345678", terminationReason="NO_TOOL_CALL")
+        self.assertEqual(len(self.messages()), 3)
+        self.assertIn("Antigravity [Subagent] 本轮结束 · 1m10s", self.messages()[2]["content"])
+        # off mode: suppress all subagent notifications including errors and questions.
+        self.env["KOOK_NOTIFY_SUBAGENT"] = "off"
+        self.call_agy("Stop", now=2080, conversationId="sub-5555", rootConversationId="conv-12345678", terminationReason="ERROR")
+        self.call_agy("PreToolUse", now=2081, conversationId="sub-5555", rootConversationId="conv-12345678",
+                      toolCall={"id": "sq2", "name": "ask_question", "args": {}})
+        self.assertEqual(len(self.messages()), 3)
+
+    def test_codex_subagent_detection_and_modes(self):
+        sub_rollout = self.root / "subagent.jsonl"
+        sub_rollout.write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {
+                "id": "sub-codex-1",
+                "parent_thread_id": "main-codex-1",
+                "agent_nickname": "Tesla",
+                "agent_path": "/root/review_spec",
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": "main-codex-1", "depth": 1, "agent_nickname": "Tesla"}}},
+            },
+        }) + "\n", encoding="utf-8")
+        main_rollout = self.root / "main.jsonl"
+        main_rollout.write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {"id": "main-codex-1", "source": "cli"},
+        }) + "\n", encoding="utf-8")
+        # Default skip mode: subagent normal Stop & text question skipped, PermissionRequest pushed with [Subagent: Tesla].
+        self.call("UserPromptSubmit", now=1000, session_id="sub-codex-1", turn_id="t1", transcript_path=sub_rollout.as_posix())
+        self.call("Stop", now=1200, session_id="sub-codex-1", turn_id="t1", transcript_path=sub_rollout.as_posix(),
+                  last_assistant_message="Please confirm A or B.")
+        self.assertEqual(self.messages(), [])
+        self.call("PermissionRequest", now=1005, session_id="sub-codex-1", turn_id="t2", tool_name="Bash",
+                  transcript_path=sub_rollout.as_posix())
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("Codex [Subagent: Tesla] 需要权限审批 · Bash", self.messages()[0]["content"])
+        # Main session with rollout still pushes normally without [Subagent].
+        self.call("UserPromptSubmit", now=1000, session_id="main-codex-1", turn_id="tm1", transcript_path=main_rollout.as_posix())
+        self.call("Stop", now=1070, session_id="main-codex-1", turn_id="tm1", transcript_path=main_rollout.as_posix())
+        self.assertEqual(len(self.messages()), 2)
+        self.assertIn("Codex 本轮结束 · 1m10s", self.messages()[1]["content"])
+        self.assertNotIn("[Subagent", self.messages()[1]["content"])
+        # tag mode: subagent Stop pushes with [Subagent: Tesla].
+        self.env["KOOK_NOTIFY_SUBAGENT"] = "tag"
+        self.call("UserPromptSubmit", now=2000, session_id="sub-codex-1", turn_id="t3", transcript_path=sub_rollout.as_posix())
+        self.call("Stop", now=2070, session_id="sub-codex-1", turn_id="t3", transcript_path=sub_rollout.as_posix())
+        self.assertEqual(len(self.messages()), 3)
+        self.assertIn("Codex [Subagent: Tesla] 本轮结束 · 1m10s", self.messages()[2]["content"])
+        # off mode: subagent PermissionRequest suppressed.
+        self.env["KOOK_NOTIFY_SUBAGENT"] = "off"
+        self.call("PermissionRequest", now=2080, session_id="sub-codex-1", turn_id="t4", tool_name="Bash",
+                  transcript_path=sub_rollout.as_posix())
+        self.assertEqual(len(self.messages()), 3)
+
+    def test_claude_subagent_detection_and_modes(self):
+        # Default skip mode: subagent Stop skipped, subagent Notification pushed with [Subagent: Explore].
+        self.call("UserPromptSubmit", now=1000, platform="claude", turn_id="", agent_id="ag1", agent_type="Explore")
+        self.call("Stop", now=1200, platform="claude", turn_id="", agent_id="ag1", agent_type="Explore")
+        self.assertEqual(self.messages(), [])
+        self.call("Notification", now=1205, platform="claude", turn_id="", agent_id="ag1", agent_type="Explore",
+                  notification_type="permission_prompt")
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("Claude Code [Subagent: Explore] 需要你的注意", self.messages()[0]["content"])
+        self.env["KOOK_NOTIFY_SUBAGENT"] = "off"
+        self.call("Notification", now=1210, platform="claude", turn_id="", agent_id="ag1", agent_type="Explore")
+        self.assertEqual(len(self.messages()), 1)
 
     def test_antigravity_invalid_json_emits_empty_object(self):
         result = subprocess.run([BASH, (self.plugin / "scripts/on-event.sh").as_posix(), "antigravity"],
