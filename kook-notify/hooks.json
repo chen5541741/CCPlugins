@@ -1,0 +1,42 @@
+{
+  "kook-notify": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash ./scripts/on-event.sh antigravity",
+        "timeout": 20
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ./scripts/on-event.sh antigravity",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ./scripts/on-event.sh antigravity",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash ./scripts/on-event.sh antigravity",
+        "timeout": 20
+      }
+    ]
+  }
+}

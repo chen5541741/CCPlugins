@@ -22,5 +22,6 @@ jobs:
           command -v curl
           command -v sha256sum
           for script in kook-notify/scripts/*.sh; do bash -n "$script"; done
+          for json in kook-notify/hooks.json kook-notify/.antigravity-plugin/plugin.json kook-notify/.claude-plugin/plugin.json kook-notify/.codex-plugin/plugin.json kook-notify/hooks/*.json; do jq empty "$json"; done
       - name: Hook contract tests (fake HTTP)
         run: python kook-notify/tests/test_hooks.py -v

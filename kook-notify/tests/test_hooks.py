@@ -38,7 +38,7 @@ class HookTests(unittest.TestCase):
         self.bin.mkdir()
         self.output = self.root / "messages.jsonl"
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("KOOK_", "CLAUDE_", "PLUGIN_"))}
+                    if not k.startswith(("KOOK_", "CLAUDE_", "PLUGIN_", "ANTIGRAVITY_"))}
         self.env.update(HOME=self.home.as_posix(), KOOK_STATE_DIR=(self.root / "state").as_posix(),
                         KOOK_BOT_TOKEN="fake-test-token", KOOK_TARGET_TYPE="channel",
                         KOOK_TARGET_ID="123", TEST_NOW="1000", TEST_OUTPUT=self.output.as_posix(), LC_ALL="C.UTF-8")
@@ -74,6 +74,18 @@ class HookTests(unittest.TestCase):
                                 env=env, cwd=self.root, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"fake-test-token", result.stderr)
+        return result
+
+    def call_agy(self, event, now=1000, **fields):
+        payload = {"hookEventName": event, "conversationId": "conv-12345678",
+                   "rootConversationId": "conv-12345678", "cwd": str(self.project), **fields}
+        env = {**self.env, "TEST_NOW": str(now)}
+        result = subprocess.run([BASH, (self.plugin / "scripts/on-event.sh").as_posix(), "antigravity"],
+                                input=json.dumps(payload, ensure_ascii=False).encode(),
+                                env=env, cwd=self.plugin, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(result.stdout.strip(), b"{}")
         self.assertNotIn(b"fake-test-token", result.stderr)
         return result
 
@@ -279,6 +291,106 @@ class HookTests(unittest.TestCase):
         transcript.write_text('{"type":"ai-title","aiTitle":"Existing title"}\n', encoding="utf-8")
         self.call("Notification", platform="claude", turn_id="", transcript_path=transcript.as_posix())
         self.assertIn("Existing title", self.messages()[0]["content"])
+
+    def test_antigravity_turn_threshold_and_invocation_num(self):
+        self.call_agy("PreInvocation", now=1000, invocationNum=0)
+        self.call_agy("PreInvocation", now=1050, invocationNum=1)
+        self.call_agy("Stop", now=1059, terminationReason="NO_TOOL_CALL", executionNum=0, fullyIdle=True)
+        self.assertEqual(self.messages(), [])
+        # Protojson may omit zero-valued invocationNum; treat missing as 0.
+        self.call_agy("PreInvocation", now=2000)
+        self.call_agy("PreInvocation", now=2050, invocationNum=2)
+        self.call_agy("Stop", now=2060, terminationReason="NO_TOOL_CALL", executionNum=0, fullyIdle=True)
+        self.call_agy("Stop", now=2061, terminationReason="NO_TOOL_CALL", executionNum=0, fullyIdle=True)
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("Antigravity 本轮结束 · 1m0s · 会话 conv-123", self.messages()[0]["content"])
+        self.assertIn("项目 with spaces", self.messages()[0]["content"])
+
+    def test_antigravity_ask_question_dedup_and_non_question_ignored(self):
+        self.call_agy("PreInvocation", now=1000, invocationNum=0)
+        for tool_id in ["q1", "q1", "q2"]:
+            self.call_agy("PreToolUse", now=1005, toolCall={"id": tool_id, "name": "ask_question",
+                          "args": {"questions": [{"question": "secret question"}]}})
+        self.call_agy("PostToolUse", now=1010, toolCall={"id": "q2", "name": "ask_question", "args": {}})
+        self.call_agy("PreToolUse", now=1012, toolCall={"id": "cmd1", "name": "run_command",
+                      "args": {"CommandLine": "ls"}})
+        self.assertEqual(len(self.messages()), 2)
+        self.assertIn("Antigravity 需要你回答", self.messages()[0]["content"])
+        self.assertNotIn("secret question", self.messages()[0]["content"])
+
+    def test_antigravity_abnormal_termination_and_user_canceled(self):
+        self.call_agy("PreInvocation", now=1000, invocationNum=0)
+        self.call_agy("Stop", now=1200, terminationReason="USER_CANCELED", executionNum=0, fullyIdle=True)
+        self.assertEqual(self.messages(), [])
+        expected = [
+            ("ERROR", "异常中断 · 执行出错"),
+            ("MAX_INVOCATIONS", "异常中断 · 达到最大调用次数"),
+            ("MAX_TOKEN_BUDGET_EXCEEDED", "异常中断 · 超出 Token 预算"),
+            ("TERMINAL_CUSTOM_HOOK", "异常中断 · 被 Hook 终止"),
+        ]
+        for idx, (reason, text) in enumerate(expected, start=1):
+            self.call_agy("PreInvocation", now=1000 * idx, invocationNum=0)
+            self.call_agy("Stop", now=1000 * idx + 5, terminationReason=reason, executionNum=0, fullyIdle=True)
+            self.assertEqual(len(self.messages()), idx)
+            self.assertIn(text, self.messages()[-1]["content"])
+
+    def test_antigravity_transcript_question_and_full_preference(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        compact = logs / "transcript.jsonl"
+        full = logs / "transcript_full.jsonl"
+        compact.write_text(
+            json.dumps({"type": "USER_INPUT", "content": "Help me"}) + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "content": "Long summary truncated...",
+                          "truncated_fields": ["content"]}) + "\n",
+            encoding="utf-8",
+        )
+        full.write_text(
+            json.dumps({"type": "USER_INPUT", "content": "Help me"}) + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "content": "Long summary...\n请选择方案 A 或 B，等待你的确认。"}) + "\n",
+            encoding="utf-8",
+        )
+        self.call_agy("PreInvocation", now=1000, invocationNum=0)
+        self.call_agy("Stop", now=1005, terminationReason="NO_TOOL_CALL", transcriptPath=compact.as_posix())
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("可能需要你回答", self.messages()[0]["content"])
+        # Subsequent turn with a new USER_INPUT must not re-match the old question.
+        with full.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "USER_INPUT", "content": "Option A"}) + "\n")
+            fh.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Implemented and verified."}) + "\n")
+        self.call_agy("PreInvocation", now=2000, invocationNum=0)
+        self.call_agy("Stop", now=2005, terminationReason="NO_TOOL_CALL", transcriptPath=compact.as_posix())
+        self.assertEqual(len(self.messages()), 1)
+        # KOOK_NOTIFY_QUESTIONS=0 disables heuristic detection.
+        self.env["KOOK_NOTIFY_QUESTIONS"] = "0"
+        compact_only = logs / "single.jsonl"
+        compact_only.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "Please confirm."}) + "\n", encoding="utf-8")
+        self.call_agy("PreInvocation", now=3000, invocationNum=0)
+        self.call_agy("Stop", now=3005, terminationReason="NO_TOOL_CALL", transcriptPath=compact_only.as_posix())
+        self.assertEqual(len(self.messages()), 1)
+
+    def test_antigravity_subagent_skip_no_workspace_and_continuation(self):
+        # Subagent turns are skipped for PreInvocation/Stop.
+        self.call_agy("PreInvocation", now=1000, conversationId="sub-1111", rootConversationId="conv-12345678", invocationNum=0)
+        self.call_agy("Stop", now=1200, conversationId="sub-1111", rootConversationId="conv-12345678", terminationReason="ERROR")
+        self.assertEqual(self.messages(), [])
+        # Continuation Stop after an earlier short Stop notifies once when threshold is met.
+        self.call_agy("PreInvocation", now=1000, invocationNum=0, cwd="", workspacePaths=[])
+        self.call_agy("Stop", now=1010, executionNum=0, continuationActive=False, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        self.assertEqual(self.messages(), [])
+        self.call_agy("Stop", now=1070, executionNum=1, continuationActive=True, fullyIdle=False, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        self.call_agy("Stop", now=1075, executionNum=1, continuationActive=True, fullyIdle=False, terminationReason="NO_TOOL_CALL", cwd="", workspacePaths=[])
+        self.assertEqual(len(self.messages()), 1)
+        content = self.messages()[0]["content"]
+        self.assertTrue(content.startswith("Antigravity 本轮结束 · 1m10s · 后台任务运行中"), content)
+        self.assertNotIn(self.plugin.name, content)
+
+    def test_antigravity_invalid_json_emits_empty_object(self):
+        result = subprocess.run([BASH, (self.plugin / "scripts/on-event.sh").as_posix(), "antigravity"],
+                                input=b"{bad", env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), b"{}")
+        self.assertEqual(self.messages(), [])
 
 
 if __name__ == "__main__":

@@ -23,7 +23,12 @@ _kook_load_env_file() {
 }
 
 kook_load_env() {
-  local script_dir="${1:-}" project_dir="${2:-${KOOK_PROJECT_DIR:-${PWD:-}}}" f
+  local script_dir="${1:-}" project_dir f
+  if [ $# -ge 2 ]; then
+    project_dir="$2"
+  else
+    project_dir="${KOOK_PROJECT_DIR:-${PWD:-}}"
+  fi
   if [ -z "$script_dir" ]; then script_dir="$(cd "$(dirname "${BASH_SOURCE[1]}")" && pwd)"; fi
   local -a candidates=()
   [ -n "${KOOK_DOTENV:-}" ] && candidates+=("$KOOK_DOTENV")

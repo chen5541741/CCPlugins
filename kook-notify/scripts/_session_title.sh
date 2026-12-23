@@ -20,5 +20,24 @@ kook_session_title() {
   # tr -d '\r' 兜底 jq.exe stdout 的 Windows text mode CRLF。
   jq -r 'select(.type=="ai-title") | .aiTitle // empty' < "$path" 2>/dev/null \
     | tail -n1 \
-    | tr -d '\r'
+    | tr -d '\r' || return 0
+}
+
+# 从 Antigravity 本地 Language Server 查询会话标题（仅取 annotations.title，
+# 不回退到包含原始用户 prompt 的 state.summary）。
+kook_antigravity_title() {
+  local conversation_id="${1:-}" resp=""
+  [ -n "$conversation_id" ] || return 0
+  [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] || return 0
+  [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ] || return 0
+  resp="$(
+    jq -cn --arg id "$conversation_id" '{conversationId:$id}' \
+    | curl --fail --silent --max-time 1 \
+        -X POST "http://${ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/GetConversation" \
+        -H "Content-Type: application/json" \
+        -H "Connect-Protocol-Version: 1" \
+        -H "x-antigravity-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+        --data-binary @- 2>/dev/null
+  )" || return 0
+  printf '%s' "$resp" | jq -r '.annotations.title // empty | select(type == "string")' 2>/dev/null | tr -d '\r\n' || return 0
 }

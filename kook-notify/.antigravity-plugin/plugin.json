@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "kook-notify",
+  "displayName": "Kook Notify",
+  "version": "0.3.0",
+  "description": "Push KOOK notifications when an Antigravity turn completes, asks a question, or terminates abnormally.",
+  "author": {
+    "name": "nearl"
+  },
+  "repository": "https://github.com/chen5541741/CCPlugins",
+  "keywords": [
+    "kook",
+    "notification",
+    "hook",
+    "push",
+    "bot"
+  ]
+}
